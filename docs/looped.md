@@ -313,8 +313,24 @@ device bodies against `hipml_core::ops`.
 `hipml loop-gate --gguf <file> --adapter <file> --passes N` is the on-device
 gate: it compares looped device logits against the looped CPU reference per
 pass count, and checks stock CPU ids at T=1 for identity. It exits non-zero on
-any row. Phase 1 does not run it — no GPU is touched — so the table on the
-card is the claim and Phase 2 fills it.
+any row.
+
+Run on an R9700 with `Qwen3.8-27B-Q4_K_M` and the trained adapter, the gate is
+**red above T=1**:
+
+| T | max abs | logits | ids |
+|---|---|---|---|
+| 1 | 4.5e-5 | ok | ok (stock) |
+| 2 | 7.4e0 | FAIL | FAIL |
+| 3 | 7.4e0 | FAIL | FAIL |
+
+T=1 is the shipped model, adapter loaded, token for token. The extra passes do
+not yet reproduce the CPU reference on device: the gap is structural (both
+counts are ~7.4, so it does not accumulate per pass) and the looped device
+forward is not usable until it is closed. The first runs also found three
+defects, now fixed: the coda LoRA was applied at T=1, `enable_loop` made the
+stock walks run the appended pass blocks, and the gate used an elementwise
+tolerance on end-to-end logits.
 
 ## Phase 2 measurement plan
 

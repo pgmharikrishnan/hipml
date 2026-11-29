@@ -279,7 +279,7 @@ impl<'a> GpuEngine<'a> {
         super::trace::mark(&mut self.trace, l, "embed")?;
 
         let mut ssm_idx = 0usize;
-        for b in 0..super::layer_limit(self.layers.len()) {
+        for b in 0..super::layer_limit(self.layers.len()).min(self.cfg.n_layer) {
             let block = &self.layers[b];
             l.rmsnorm_rows(&c.x, &block.attn_norm, &c.t, n, cfg.eps, rows)?;
             let block_out: &Buffer = match &block.kind {

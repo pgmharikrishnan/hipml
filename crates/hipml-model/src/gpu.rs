@@ -504,7 +504,9 @@ impl<'a> GpuEngine<'a> {
             )?;
         }
 
-        for i in 0..layer_limit(self.layers.len()) {
+        // `enable_loop` appends the pass blocks after the real layers; the
+        // stock walk must stop at the model's own layer count.
+        for i in 0..layer_limit(self.layers.len()).min(cfg.n_layer) {
             let block = &self.layers[i];
             let block_out: &Buffer = match &block.kind {
                 BlockKind::Ssm(s) => {

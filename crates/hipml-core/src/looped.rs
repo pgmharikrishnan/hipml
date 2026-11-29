@@ -12,7 +12,7 @@ use crate::attention::KvState;
 use crate::config::Config;
 use crate::delta::SsmState;
 use crate::hook::ProjHook;
-use crate::loopw::{CoreStepW, EntryW, LoopWeights, CORE_END, CORE_START};
+use crate::loopw::{BlockHook, CoreStepW, EntryW, LoopWeights, CORE_END, CORE_START};
 use crate::model::{Ffn, Model, State};
 use crate::ops::{residual_add_f32, rmsnorm_f32};
 
@@ -145,8 +145,15 @@ impl<'a> LoopedModel<'a> {
         }
 
         let mut x = m_prev;
+        // T=1 is the shipped model: the reference calls the stock forward and
+        // attaches no coda LoRA, so neither does this path.
+        let looped = fold.is_some();
         for i in CORE_END..cfg.n_layer {
-            let hook = self.w.coda_hook(i);
+            let hook = if looped {
+                self.w.coda_hook(i)
+            } else {
+                BlockHook::default()
+            };
             let kv = &mut st.base.kv[i];
             let ssm = &mut st.base.ssm[i];
             x = self.layer_step(i, x, kv, ssm, pos, Some(&hook))?;
