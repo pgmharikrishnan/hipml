@@ -31,6 +31,7 @@ use hipml_model::gpu::{GpuEngine, GpuState, Snap, SpecStats};
 
 use super::metrics::Metrics;
 
+mod eager;
 #[path = "sched/fail.rs"]
 mod fail;
 #[path = "sched/rows.rs"]
@@ -128,7 +129,7 @@ pub struct Done {
     pub hit_tokens: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SchedCfg {
     pub ctx: usize,
     pub slots: usize,
@@ -140,12 +141,22 @@ pub struct SchedCfg {
     /// True when batched decode at B>=4 uses the WMMA tile, i.e. when the
     /// batch path is not bit-identical to the single-column launch.
     pub skinny: bool,
+    /// `--loop-passes`. Above 1 the server serves one request at a time on the
+    /// single-sequence engine, which is the only engine with pass blocks.
+    pub loop_passes: usize,
+    /// `--loop-adapter`, the F32 safetensors checkpoint.
+    pub loop_adapter: Option<String>,
+    /// `--loopcd`, the LoopCD-Hidden weight.
+    pub loop_cd: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Spec,
     Batch,
+    /// The looped retrofit: one request on the single-sequence engine, which
+    /// owns the per-pass KV and GDN state. No batching, no speculation.
+    Eager,
 }
 
 struct Prefill {
@@ -170,6 +181,17 @@ struct Spec {
     snaps: Snap,
     next: u32,
     stats: SpecStats,
+    emitted: usize,
+    prefill_ms: f64,
+    hit_tokens: usize,
+}
+
+/// A looped request decoding on the single-sequence engine.
+struct Eager {
+    job: Job,
+    st: GpuState,
+    /// The last id sent to the client; the next step's input.
+    next: u32,
     emitted: usize,
     prefill_ms: f64,
     hit_tokens: usize,
@@ -268,12 +290,19 @@ fn prepare(
 ) -> Result<Admitted, String> {
     let len = job.prompt.len();
     let n = engine.n_embd();
+    // A looped engine keeps `T-1` extra sets of KV rows and GDN state beside
+    // the base ones, and no snapshot covers them: the prefix cache would
+    // restore a base state the pass blocks cannot resume from.
+    let looped = engine.loop_passes() > 1;
+    if looped {
+        mode = Mode::Eager;
+    }
     engine.reset_state()?;
     let mut st = engine.new_state();
     let mut start = 0usize;
 
     let mut restored_logits = None;
-    if !job.cache {
+    if looped || !job.cache {
         // `cache_prompt: false`: prefill everything, but still capture so a
         // later request can reuse the prefix.
     } else if let Some(hit) = engine.prefix_lookup(&job.prompt) {
@@ -296,12 +325,15 @@ fn prepare(
         metrics.update(|s| s.prefix_misses += 1);
     }
 
-    let cuts: Vec<usize> = job
-        .cuts
-        .iter()
-        .copied()
-        .filter(|c| *c > start && *c < len)
-        .collect();
+    let cuts: Vec<usize> = if looped {
+        Vec::new()
+    } else {
+        job.cuts
+            .iter()
+            .copied()
+            .filter(|c| *c > start && *c < len)
+            .collect()
+    };
     let capture = if mode == Mode::Spec && start == 0 {
         Some(Buffer::alloc(len * n)?)
     } else {
@@ -341,8 +373,18 @@ fn prefill_step(
     let end = cut.unwrap_or(limit);
     let tile = &pf.job.prompt[pf.done..end];
     let t = Instant::now();
-    let first =
-        engine.prefill_tile_capture(tile, &mut pf.st, pf.cap, pf.deep, pf.capture.as_ref())?;
+    // A looped run prefills one token at a time: the chunked graph replays
+    // layers 24..39 once, and a looped prompt has to replay them per pass.
+    let first = if engine.loop_passes() > 1 {
+        let (last, rest) = tile.split_last().ok_or("empty prefill tile")?;
+        for &id in rest {
+            engine.forward_token_id(id, &mut pf.st)?;
+        }
+        let logits = engine.forward_token(*last, &mut pf.st)?;
+        argmax_f32(&logits) as u32
+    } else {
+        engine.prefill_tile_capture(tile, &mut pf.st, pf.cap, pf.deep, pf.capture.as_ref())?
+    };
     let ms = t.elapsed().as_secs_f64() * 1e3;
     pf.done = end;
     pf.prefill_ms += ms;

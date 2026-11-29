@@ -1449,6 +1449,41 @@ pub const KERNELS: &[KernelSpec] = &[
         entry: "ssm_gate_norm_cols_f32",
         kind: KernelKind::PerHead { block: 256 },
     },
+    KernelSpec {
+        name: "lora_down_f32",
+        entry: "lora_down_f32",
+        kind: KernelKind::Linear { block: 256 },
+    },
+    KernelSpec {
+        name: "lora_up_add_f32",
+        entry: "lora_up_add_f32",
+        kind: KernelKind::Linear { block: 256 },
+    },
+    KernelSpec {
+        name: "rms_ratio_f32",
+        entry: "rms_ratio_f32",
+        kind: KernelKind::Linear { block: 256 },
+    },
+    KernelSpec {
+        name: "scale_f32",
+        entry: "scale_f32",
+        kind: KernelKind::Linear { block: 256 },
+    },
+    KernelSpec {
+        name: "mixer_out_f32",
+        entry: "mixer_out_f32",
+        kind: KernelKind::Linear { block: 256 },
+    },
+    KernelSpec {
+        name: "entry_out_f32",
+        entry: "entry_out_f32",
+        kind: KernelKind::Linear { block: 256 },
+    },
+    KernelSpec {
+        name: "loopcd_f32",
+        entry: "loopcd_f32",
+        kind: KernelKind::Linear { block: 256 },
+    },
 ];
 
 const fn kv_case(name: &'static str, entry: &'static str) -> KernelSpec {

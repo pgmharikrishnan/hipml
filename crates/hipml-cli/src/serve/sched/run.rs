@@ -9,6 +9,7 @@
 //! `fail.rs` for the three scopes, `step.rs` for the per-slot verdicts and
 //! `rows.rs` for the row-block admission.
 
+use super::eager::advance as loop_advance;
 use super::*;
 use super::{fail, rows, step, warm};
 use std::collections::VecDeque;
@@ -28,6 +29,21 @@ pub fn run(
     ready: std::sync::mpsc::Sender<()>,
 ) -> Result<(), String> {
     let mut engine = GpuEngine::new(model, cfg.ctx, KvMode::Q8)?;
+    // The looped retrofits load once and stay resident; the pass count is the
+    // launch's, because a per-request change would need per-slot pass state.
+    if cfg.loop_passes > 1 {
+        let path = cfg
+            .loop_adapter
+            .as_deref()
+            .ok_or("--loop-passes above 1 without --loop-adapter")?;
+        let mut lc = hipml_core::loopw::LoopConfig::with_passes(cfg.loop_passes);
+        lc.cd_omega = cfg.loop_cd;
+        lc.check(&engine.cfg)?;
+        let ts: Vec<usize> = (2..=cfg.loop_passes).collect();
+        let w = hipml_core::loopw::LoopWeights::load(path, &engine.cfg, &lc, &ts)?;
+        engine.enable_loop(&w, cfg.loop_passes)?;
+        engine.set_loop_passes(cfg.loop_passes)?;
+    }
     engine.enable_prefix_cache(cfg.prefix_entries, cfg.prefix_bytes);
     let mut mtp = if cfg.mtp {
         Some(MtpGpu::new(model, cfg.ctx)?)
@@ -47,6 +63,9 @@ pub fn run(
     let mut slots: Vec<Option<Active>> = (0..batch.slots).map(|_| None).collect();
     let mut prefill: Option<Prefill> = None;
     let mut spec: Option<Spec> = None;
+    // A looped launch decodes on the single-sequence engine, one request.
+    let mut loop_req: Option<Eager> = None;
+    let looped = cfg.loop_passes > 1;
     let mut faults = step::Faults::new();
     // Test hooks for the batch and device scopes, off unless set.
     // `HIPML_FAULT_BATCH=n` fails shared pass n once (one batch reset, then the
@@ -160,8 +179,9 @@ pub fn run(
             }
         }
 
-        // WP47: gather prefix-hit tails for one multi-row prefill.
-        if prefill.is_none() && spec.is_none() {
+        // WP47: gather prefix-hit tails for one multi-row prefill. A looped
+        // launch has no prefix cache and no batch slots, so it never gathers.
+        if prefill.is_none() && spec.is_none() && !looped {
             if let Err(e) = rows::gather(
                 &mut engine,
                 &mut batch,
@@ -179,7 +199,16 @@ pub fn run(
         // Start one prefill when the engine is free. A request is only allowed
         // to become speculative when it is alone and nothing is queued.
         let alone_next = slots.iter().all(|s| s.is_none()) && queue.len() == 1;
-        let can_admit = (alone_next && cfg.mtp) || batch.available_slots() > 0;
+        // A looped request owns the single-sequence engine until it finishes,
+        // so nothing else may be admitted, prefilled or adopted meanwhile.
+        let can_admit = if looped {
+            prefill.is_none()
+                && loop_req.is_none()
+                && slots.iter().all(|s| s.is_none())
+                && !queue.is_empty()
+        } else {
+            (alone_next && cfg.mtp) || batch.available_slots() > 0
+        };
         if prefill.is_none() && spec.is_none() && !queue.is_empty() && can_admit {
             let job = queue.pop_front().expect("checked");
             let alone = slots.iter().all(|s| s.is_none()) && queue.is_empty();
@@ -187,7 +216,9 @@ pub fn run(
             // the speculative step emits ids from the verify tile without ever
             // materialising that token's logits on the host, and a reply with
             // entries for some tokens and not others is worse than a slower one.
-            let mode = if alone && cfg.mtp && !job.lp.on {
+            let mode = if looped {
+                Mode::Eager
+            } else if alone && cfg.mtp && !job.lp.on {
                 Mode::Spec
             } else {
                 Mode::Batch
@@ -237,7 +268,9 @@ pub fn run(
                 // A request that joined while this prompt was being prefilled
                 // must not wait for a whole MTP generation.
                 let alone = slots.iter().all(|s| s.is_none()) && queue.is_empty();
-                let mode = if pf.mode == Mode::Spec && alone && cfg.mtp {
+                let mode = if pf.mode == Mode::Eager {
+                    Mode::Eager
+                } else if pf.mode == Mode::Spec && alone && cfg.mtp {
                     Mode::Spec
                 } else {
                     Mode::Batch
@@ -283,6 +316,18 @@ pub fn run(
                             snaps,
                             next: first,
                             stats: SpecStats::default(),
+                            emitted: 1,
+                            prefill_ms: pf.prefill_ms,
+                            hit_tokens: pf.hit_tokens,
+                        });
+                    }
+                    Mode::Eager => {
+                        let _ = job.tx.send(Event::Tokens(vec![first], first_lp));
+                        metrics.update(|s| s.generated_tokens += 1);
+                        loop_req = Some(Eager {
+                            job,
+                            st: pf.st,
+                            next: first,
                             emitted: 1,
                             prefill_ms: pf.prefill_ms,
                             hit_tokens: pf.hit_tokens,
@@ -424,6 +469,34 @@ pub fn run(
                     );
                     finished(&metrics, finish);
                 }
+            }
+        }
+
+        // One looped token. The job's own failure frees the engine; the request
+        // is the only one, so no other slot can be affected.
+        if let Some(mut e) = loop_req.take() {
+            let mut keep = true;
+            match loop_advance(&mut engine, &mut e, &metrics) {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    send_done(
+                        &e.job.tx,
+                        &e.job,
+                        reason,
+                        e.emitted,
+                        e.prefill_ms,
+                        e.hit_tokens,
+                    );
+                    finished(&metrics, reason);
+                    keep = false;
+                }
+                Err(err) => {
+                    fail::job(&mut engine, &metrics, &e.job, "loop step", &err);
+                    keep = false;
+                }
+            }
+            if keep {
+                loop_req = Some(e);
             }
         }
 

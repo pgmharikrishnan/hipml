@@ -839,6 +839,61 @@ mod imp {
             )
         }
 
+        /// Add the looped adapter's deltas to `q|gate`, `k` and `v` in place,
+        /// after their projections and before the per-head norm and rope.
+        ///
+        /// `pairs` is `(site, lora_a, lora_b, n_in, n_out, rank)` with both
+        /// matrices in the checkpoint's orientation; sites this layer does not
+        /// own are ignored.
+        pub fn apply_loras_qkv(
+            &self,
+            l: &Launcher,
+            x: &Buffer,
+            t: &Buffer,
+            pairs: &[(
+                hipml_core::hook::Site,
+                &ByteBuffer,
+                &ByteBuffer,
+                usize,
+                usize,
+                usize,
+            )],
+        ) -> Result<(), String> {
+            for (site, a, b, n_in, n_out, rank) in pairs {
+                let y = match site {
+                    hipml_core::hook::Site::AttnQ => &self.qg,
+                    hipml_core::hook::Site::AttnK => &self.k,
+                    hipml_core::hook::Site::AttnV => &self.v,
+                    _ => continue,
+                };
+                l.lora_add(x, a, b, t, y, *n_in, *n_out, *rank)?;
+            }
+            Ok(())
+        }
+
+        /// Add the `o_proj` delta: the adapter reads the gated attention output
+        /// and lands on the projection's result.
+        pub fn apply_loras_out(
+            &self,
+            l: &Launcher,
+            t: &Buffer,
+            pairs: &[(
+                hipml_core::hook::Site,
+                &ByteBuffer,
+                &ByteBuffer,
+                usize,
+                usize,
+                usize,
+            )],
+        ) -> Result<(), String> {
+            for (site, a, b, n_in, n_out, rank) in pairs {
+                if *site == hipml_core::hook::Site::AttnO {
+                    l.lora_add(&self.out, a, b, t, &self.y, *n_in, *n_out, *rank)?;
+                }
+            }
+            Ok(())
+        }
+
         /// The `attn_output` projection on its own.
         pub fn out_gemv(&self, l: &Launcher) -> Result<(), String> {
             let d = self.dims;
@@ -1181,6 +1236,38 @@ impl AttnLayer {
     }
 
     pub fn out_gemv(&self, _l: &crate::Launcher) -> Result<(), String> {
+        Err("hipml was built without the `hip` feature".to_string())
+    }
+    pub fn apply_loras_qkv(
+        &self,
+        _l: &crate::Launcher,
+        _x: &hipml_hip::Buffer,
+        _t: &hipml_hip::Buffer,
+        _pairs: &[(
+            hipml_core::hook::Site,
+            &hipml_hip::ByteBuffer,
+            &hipml_hip::ByteBuffer,
+            usize,
+            usize,
+            usize,
+        )],
+    ) -> Result<(), String> {
+        Err("hipml was built without the `hip` feature".to_string())
+    }
+
+    pub fn apply_loras_out(
+        &self,
+        _l: &crate::Launcher,
+        _t: &hipml_hip::Buffer,
+        _pairs: &[(
+            hipml_core::hook::Site,
+            &hipml_hip::ByteBuffer,
+            &hipml_hip::ByteBuffer,
+            usize,
+            usize,
+            usize,
+        )],
+    ) -> Result<(), String> {
         Err("hipml was built without the `hip` feature".to_string())
     }
 

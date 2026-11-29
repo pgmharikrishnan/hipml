@@ -48,6 +48,15 @@ struct Args {
     topk: usize,
     /// Write the prefill's final logit row as raw little-endian f32.
     dump: Option<String>,
+    /// `--loop-passes`: passes over layers 24..39. 1 is the stock model.
+    loop_passes: usize,
+    /// `--loop-adapter`: the F32 safetensors checkpoint, required above 1.
+    loop_adapter: Option<String>,
+    /// `--loopcd`: LoopCD-Hidden weight; `None` keeps the checkpoint default
+    /// (0.15 at 3+ passes, off below).
+    loopcd: Option<f32>,
+    /// `--loop-mtp`: the calibrated drafter, as `hipml loop-import` writes it.
+    loop_mtp: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -71,6 +80,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
         // 0 is off. `--dump-at` still defaults its own report to top-8 below.
         topk: 0,
         dump: None,
+        loop_passes: 1,
+        loop_adapter: None,
+        loopcd: None,
+        loop_mtp: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -170,6 +183,24 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.dump = Some(need(i)?.to_string());
                 i += 2;
             }
+            "--loop-passes" => {
+                a.loop_passes = need(i)?
+                    .parse()
+                    .map_err(|e| format!("bad --loop-passes: {e}"))?;
+                i += 2;
+            }
+            "--loop-adapter" => {
+                a.loop_adapter = Some(need(i)?.to_string());
+                i += 2;
+            }
+            "--loopcd" => {
+                a.loopcd = Some(need(i)?.parse().map_err(|e| format!("bad --loopcd: {e}"))?);
+                i += 2;
+            }
+            "--loop-mtp" => {
+                a.loop_mtp = Some(need(i)?.to_string());
+                i += 2;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -178,6 +209,23 @@ fn parse(args: &[String]) -> Result<Args, String> {
     }
     if a.compare_cpu && (a.reps > 1 || a.json) {
         return Err("--compare-cpu cannot be combined with --reps > 1 or --json".to_string());
+    }
+    if a.loop_passes > 1 {
+        if a.loop_adapter.is_none() {
+            return Err("--loop-passes above 1 needs --loop-adapter".to_string());
+        }
+        if a.graph {
+            return Err("--graph is the stock token graph; looped runs decode eagerly".to_string());
+        }
+        if a.compare_cpu {
+            return Err("--compare-cpu compares the stock prefill; use loop-gate".to_string());
+        }
+    }
+    if a.loop_mtp.is_some() && a.loop_passes == 1 {
+        return Err(
+            "--loop-mtp is trained against the looped hidden; it needs --loop-passes above 1"
+                .to_string(),
+        );
     }
     Ok(a)
 }
@@ -276,7 +324,7 @@ pub fn generate(args: &[String]) -> i32 {
     let n_ctx = a.ctx.unwrap_or(prompt_ids.len() + a.tokens + 8);
 
     let t_load = Instant::now();
-    let (model, report) = match Model::load(&a.gguf) {
+    let (mut model, report) = match Model::load(&a.gguf) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("generate: resident load: {e}");
@@ -284,6 +332,24 @@ pub fn generate(args: &[String]) -> i32 {
         }
     };
     let model_load_s = t_load.elapsed().as_secs_f64();
+    // The calibrated drafter installs over the inline `blk.64` block, so the
+    // engine's resident set carries the looped head instead of the stock one.
+    if let Some(path) = &a.loop_mtp {
+        match model.load_sidecar(path) {
+            Ok(bytes) => {
+                if !a.json {
+                    println!(
+                        "loop-mtp:  {path} ({:.1} MiB resident)",
+                        bytes as f64 / 1048576.0
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("generate: --loop-mtp {path}: {e}");
+                return 1;
+            }
+        }
+    }
     if !a.json {
         println!(
             "resident: {:.2} GiB in {} tensors on {} (upload {:.1}s)",
@@ -300,6 +366,7 @@ pub fn generate(args: &[String]) -> i32 {
     // chunked path by default: the token loop agreeing with the oracle says
     // nothing about the path every benchmark number is measured on.
     let chunk = match a.chunk {
+        _ if a.loop_passes > 1 => None,
         Some(0) => None,
         Some(n) => Some(n),
         None => Some(2048),
@@ -310,6 +377,30 @@ pub fn generate(args: &[String]) -> i32 {
             None => println!("prefill:    token loop (one decode step per prompt id)"),
         }
     }
+
+    // The looped adapters are loaded and folded once, then shared by every
+    // engine a rep builds; a rep still starts from zeroed caches.
+    let loop_weights = match &a.loop_adapter {
+        Some(path) if a.loop_passes > 1 => {
+            let mut lc = hipml_core::loopw::LoopConfig::with_passes(a.loop_passes);
+            if let Some(w) = a.loopcd {
+                lc.cd_omega = w;
+            }
+            let loaded = loop_config(&a.gguf).and_then(|cfg| {
+                lc.check(&cfg)?;
+                let ts: Vec<usize> = (2..=a.loop_passes).collect();
+                hipml_core::loopw::LoopWeights::load(path, &cfg, &lc, &ts)
+            });
+            match loaded {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    eprintln!("generate: loop adapters: {e}");
+                    return 1;
+                }
+            }
+        }
+        _ => None,
+    };
 
     let mut reps: Vec<Rep> = Vec::with_capacity(a.reps);
     let mut weight_bytes = 0u64;
@@ -323,6 +414,16 @@ pub fn generate(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        if let Some(w) = &loop_weights {
+            if let Err(e) = engine.enable_loop(w, a.loop_passes) {
+                eprintln!("generate: loop adapters: {e}");
+                return 1;
+            }
+            if let Err(e) = engine.set_loop_passes(a.loop_passes) {
+                eprintln!("generate: loop passes: {e}");
+                return 1;
+            }
+        }
         let engine_build_ms = t_engine.elapsed().as_secs_f64() * 1e3;
         if rep == 0 {
             weight_bytes = engine.weight_bytes() as u64;
@@ -676,6 +777,13 @@ pub fn generate(args: &[String]) -> i32 {
     );
     println!("text:       {}", tok.decode_text(&last.ids));
     0
+}
+
+/// The GGUF's hyperparameters, for the adapter load's shape checks, which run
+/// before an engine exists.
+fn loop_config(gguf: &str) -> Result<hipml_core::config::Config, String> {
+    let mut g = hipml_core::gguf::Gguf::open(gguf).map_err(|e| format!("{gguf}: {e}"))?;
+    hipml_core::config::Config::from_gguf(&mut g).map_err(|e| format!("config: {e}"))
 }
 
 fn first_logits(

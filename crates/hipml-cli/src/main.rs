@@ -39,6 +39,9 @@ mod gen_cmd;
 mod gpu_bench_cmd;
 mod kv_cmds;
 mod load_cmd;
+#[cfg(feature = "hip")]
+mod loop_gate;
+mod loop_import;
 mod moe_gate;
 #[cfg(feature = "hip")]
 mod mtp_batch_cmd;
@@ -140,6 +143,9 @@ fn main() {
         }
         #[cfg(feature = "hip")]
         "gdn-parity" => std::process::exit(gdn_parity::run(&args[1..])),
+        #[cfg(feature = "hip")]
+        "loop-gate" => std::process::exit(loop_gate::run(&args[1..])),
+        "loop-import" => std::process::exit(loop_import::run(&args[1..])),
         #[cfg(feature = "hip")]
         "ssm" => std::process::exit(ssm_cmd::ssm(&args[1..])),
         #[cfg(feature = "hip")]

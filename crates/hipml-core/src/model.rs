@@ -24,6 +24,7 @@ use crate::attention::{attn_layer_f32, FullAttnW, KvState};
 use crate::config::Config;
 use crate::delta::{ssm_layer_f32, SsmState, SsmW};
 use crate::gguf::Gguf;
+use crate::hook::{ProjHook, Site};
 use crate::mat::Mat;
 use crate::mmap::Map;
 use crate::moe::{moe_ffn_routed, DenseFfn, MoeW, Route};
@@ -37,10 +38,22 @@ pub struct FfnW {
 
 impl FfnW {
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        self.forward_hooked(x, None)
+    }
+
+    /// [`FfnW::forward`] with an adapter hook on `up_proj` and `down_proj`.
+    pub fn forward_hooked(&self, x: &[f32], hook: Option<&dyn ProjHook>) -> Vec<f32> {
         let gate = self.gate.gemv(x);
-        let up = self.up.gemv(x);
+        let mut up = self.up.gemv(x);
+        if let Some(h) = hook {
+            h.apply(Site::MlpUp, x, &mut up);
+        }
         let act = crate::ops::silu_mul_f32(&gate, &up);
-        self.down.gemv(&act)
+        let mut y = self.down.gemv(&act);
+        if let Some(h) = hook {
+            h.apply(Site::MlpDown, &act, &mut y);
+        }
+        y
     }
 }
 

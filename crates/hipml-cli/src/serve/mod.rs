@@ -52,6 +52,14 @@ struct Args {
     /// Requests allowed to wait for a slot. 0 means "slots only".
     max_queue: Option<usize>,
     max_conns: usize,
+    /// `--loop-passes`: the launch default for the looped retrofit.
+    loop_passes: usize,
+    /// `--loop-adapter`: the F32 safetensors checkpoint.
+    loop_adapter: Option<String>,
+    /// `--loopcd`: LoopCD-Hidden weight.
+    loopcd: Option<f32>,
+    /// `--loop-mtp`: the calibrated MTP head, as `loop-import` writes it.
+    loop_mtp: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -83,6 +91,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
         prefix_mb: 2048,
         max_queue: None,
         max_conns: 64,
+        loop_passes: 1,
+        loop_adapter: None,
+        loopcd: None,
+        loop_mtp: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -150,6 +162,24 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .map_err(|e| format!("bad --max-conns: {e}"))?;
                 i += 2;
             }
+            "--loop-passes" => {
+                a.loop_passes = need(i)?
+                    .parse()
+                    .map_err(|e| format!("bad --loop-passes: {e}"))?;
+                i += 2;
+            }
+            "--loop-adapter" => {
+                a.loop_adapter = Some(need(i)?.to_string());
+                i += 2;
+            }
+            "--loopcd" => {
+                a.loopcd = Some(need(i)?.parse().map_err(|e| format!("bad --loopcd: {e}"))?);
+                i += 2;
+            }
+            "--loop-mtp" => {
+                a.loop_mtp = Some(need(i)?.to_string());
+                i += 2;
+            }
             "--help" | "-h" => return Err("help".to_string()),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -214,6 +244,41 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
+    // The looped retrofit's per-pass KV rows, GDN state and entry/mixer scratch
+    // live in the single-sequence engine. `BatchEngine` holds packed per-slot
+    // state with no room for them, so a looped launch serves exactly one
+    // request at a time: one slot, no speculation.
+    if a.loop_passes > 1 {
+        if a.loop_adapter.is_none() {
+            eprintln!("serve: --loop-passes above 1 needs --loop-adapter");
+            return 2;
+        }
+        if a.slots != 1 {
+            eprintln!(
+                "serve: --loop-passes {} needs --slots 1 (got {}): the looped retrofit \
+                 carries per-pass KV and GDN state on the single-sequence engine, and the \
+                 batched engine has no room for it",
+                a.loop_passes, a.slots
+            );
+            return 2;
+        }
+        if a.drafts > 0 || a.mtp.is_some() {
+            eprintln!(
+                "serve: looped serving does not speculate yet; pass --drafts 0 and omit --mtp \
+                 (and --loop-mtp)"
+            );
+            return 2;
+        }
+    } else {
+        if a.loop_mtp.is_some() {
+            eprintln!("serve: --loop-mtp needs --loop-passes above 1");
+            return 2;
+        }
+        if a.loop_adapter.is_some() {
+            eprintln!("serve: --loop-adapter needs --loop-passes above 1");
+            return 2;
+        }
+    }
     let (mut model, report) = match Model::load(&a.gguf) {
         Ok(m) => m,
         Err(e) => {
@@ -259,6 +324,11 @@ pub fn run(args: &[String]) -> i32 {
         prefix_bytes: a.prefix_mb.max(1) * 1024 * 1024,
         mtp: a.mtp.is_some() && a.drafts > 0,
         skinny,
+        loop_passes: a.loop_passes,
+        loop_adapter: a.loop_adapter.clone(),
+        loop_cd: a
+            .loopcd
+            .unwrap_or(if a.loop_passes >= 3 { 0.15 } else { 0.0 }),
     };
     let metrics = Arc::new(Metrics::default());
     // Backpressure. The real limit is VRAM slots; the queue is a small
@@ -290,7 +360,7 @@ pub fn run(args: &[String]) -> i32 {
         jobs: tx,
         next_id: std::sync::atomic::AtomicU64::new(0),
         model: a.gguf.clone(),
-        cfg,
+        cfg: cfg.clone(),
         inflight,
         conns,
         exact: !skinny,

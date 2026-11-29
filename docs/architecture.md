@@ -100,6 +100,12 @@ the same number of greedy steps, and compares the id streams and the logits.
 The bug that motivated it is written up in
 [`wp42-forward-parity.md`](notes/wp42-forward-parity.md).
 
+The one retrofit that changes the forward's shape rather than a kernel is the
+looped Qwen3.8-27B adapter set: layers 24..39 run `T` times behind flags, with
+trained adapters between passes. Its specification, tensor table, per-pass
+state budget and its own gate (`hipml loop-gate`) are in
+[`looped.md`](looped.md).
+
 ## What it does not do
 
 One model architecture, one quantization mix, one GPU target (`gfx1201`), one

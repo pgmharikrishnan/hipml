@@ -457,7 +457,7 @@ impl<'a> GpuEngine<'a> {
         if let Some(r) = rep.as_mut() {
             r.lap(l, |r| &mut r.elementwise_ms);
         }
-        for i in 0..layer_limit(self.layers.len()) {
+        for i in 0..layer_limit(self.layers.len()).min(self.cfg.n_layer) {
             let block = &self.layers[i];
             let block_out: &Buffer = match &block.kind {
                 BlockKind::Ssm(s) => {
@@ -665,6 +665,14 @@ impl<'a> GpuEngine<'a> {
 
     /// Allocate (or grow) the chunk scratch. Called by `prefill_chunked`.
     fn ensure_chunk(&mut self, tokens: usize, deep: bool) -> Result<(), String> {
+        // The chunked graph batches layers 24..39 once; a looped run has to
+        // replay them per pass with a workspace entry and a mixer in between.
+        // Rather than silently prefilling with the stock forward, refuse.
+        if self.passes > 1 {
+            return Err(
+                "looped runs prefill through the token loop, not the chunked graph".to_string(),
+            );
+        }
         let have = match &self.chunk {
             Some((cap, c)) => *cap >= tokens && (c.attn_splits > 1) == deep,
             None => false,

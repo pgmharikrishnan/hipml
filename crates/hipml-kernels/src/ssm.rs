@@ -20,6 +20,7 @@
 //! tensors quantized, so the GEMV calls are the one thing that changes when
 //! this is wired to it.
 
+use crate::Launcher;
 use hipml_core::config::Config;
 use hipml_core::parity::OpCase;
 use hipml_hip::{ffi, Buffer, ByteBuffer, Kernel, Module, Stream};
@@ -533,6 +534,59 @@ impl<'a> SsmGpuLayer<'a> {
     /// Scratch the graph normalises into, and the projection output.
     pub fn input(&self) -> &Buffer {
         &self.x
+    }
+
+    /// Add the looped adapter's deltas to `qkv`, the beta logits and the alpha
+    /// row, after the four input projections and before the gate kernels.
+    ///
+    /// `pairs` is `(site, lora_a, lora_b, n_in, n_out, rank)`, both matrices in
+    /// the checkpoint's orientation; other sites are ignored.
+    pub fn apply_loras_in(
+        &self,
+        l: &Launcher,
+        x: &Buffer,
+        t: &Buffer,
+        pairs: &[(
+            hipml_core::hook::Site,
+            &ByteBuffer,
+            &ByteBuffer,
+            usize,
+            usize,
+            usize,
+        )],
+    ) -> Result<(), String> {
+        for (site, a, b, n_in, n_out, rank) in pairs {
+            let y = match site {
+                hipml_core::hook::Site::SsmQkv => &self.qkv,
+                hipml_core::hook::Site::SsmBeta => &self.beta_raw,
+                hipml_core::hook::Site::SsmAlpha => &self.alpha_raw,
+                _ => continue,
+            };
+            l.lora_add(x, a, b, t, y, *n_in, *n_out, *rank)?;
+        }
+        Ok(())
+    }
+
+    /// Add the `out_proj` delta on the gated RMS output.
+    pub fn apply_loras_out(
+        &self,
+        l: &Launcher,
+        t: &Buffer,
+        pairs: &[(
+            hipml_core::hook::Site,
+            &ByteBuffer,
+            &ByteBuffer,
+            usize,
+            usize,
+            usize,
+        )],
+    ) -> Result<(), String> {
+        for (site, a, b, n_in, n_out, rank) in pairs {
+            if *site == hipml_core::hook::Site::SsmOut {
+                l.lora_add(&self.gated, a, b, t, &self.out, *n_in, *n_out, *rank)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn output(&self) -> &Buffer {
