@@ -244,26 +244,40 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    // The looped retrofit is built into `GpuEngine`, which owns one sequence.
-    // The server's scheduler drives `BatchEngine` instead: packed per-slot KV
-    // and GDN state, with no room yet for the extra pass blocks' own caches and
-    // their per-request entry/mixer. Refuse rather than serve a mixed run.
+    // The looped retrofit's per-pass KV rows, GDN state and entry/mixer scratch
+    // live in the single-sequence engine. `BatchEngine` holds packed per-slot
+    // state with no room for them, so a looped launch serves exactly one
+    // request at a time: one slot, no speculation.
     if a.loop_passes > 1 {
         if a.loop_adapter.is_none() {
             eprintln!("serve: --loop-passes above 1 needs --loop-adapter");
             return 2;
         }
-        eprintln!(
-            "serve: --loop-passes {} is not available in the batched scheduler yet; the \
-             looped path runs in `hipml generate --device --loop-passes N --loop-adapter ...` \
-             and is checked by `hipml loop-gate`",
-            a.loop_passes
-        );
-        return 2;
-    }
-    if a.loop_mtp.is_some() {
-        eprintln!("serve: --loop-mtp needs --loop-passes above 1");
-        return 2;
+        if a.slots != 1 {
+            eprintln!(
+                "serve: --loop-passes {} needs --slots 1 (got {}): the looped retrofit \
+                 carries per-pass KV and GDN state on the single-sequence engine, and the \
+                 batched engine has no room for it",
+                a.loop_passes, a.slots
+            );
+            return 2;
+        }
+        if a.drafts > 0 || a.mtp.is_some() {
+            eprintln!(
+                "serve: looped serving does not speculate yet; pass --drafts 0 and omit --mtp \
+                 (and --loop-mtp)"
+            );
+            return 2;
+        }
+    } else {
+        if a.loop_mtp.is_some() {
+            eprintln!("serve: --loop-mtp needs --loop-passes above 1");
+            return 2;
+        }
+        if a.loop_adapter.is_some() {
+            eprintln!("serve: --loop-adapter needs --loop-passes above 1");
+            return 2;
+        }
     }
     let (mut model, report) = match Model::load(&a.gguf) {
         Ok(m) => m,
@@ -310,6 +324,11 @@ pub fn run(args: &[String]) -> i32 {
         prefix_bytes: a.prefix_mb.max(1) * 1024 * 1024,
         mtp: a.mtp.is_some() && a.drafts > 0,
         skinny,
+        loop_passes: a.loop_passes,
+        loop_adapter: a.loop_adapter.clone(),
+        loop_cd: a
+            .loopcd
+            .unwrap_or(if a.loop_passes >= 3 { 0.15 } else { 0.0 }),
     };
     let metrics = Arc::new(Metrics::default());
     // Backpressure. The real limit is VRAM slots; the queue is a small
@@ -341,7 +360,7 @@ pub fn run(args: &[String]) -> i32 {
         jobs: tx,
         next_id: std::sync::atomic::AtomicU64::new(0),
         model: a.gguf.clone(),
-        cfg,
+        cfg: cfg.clone(),
         inflight,
         conns,
         exact: !skinny,

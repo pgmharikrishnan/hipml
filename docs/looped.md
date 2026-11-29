@@ -263,13 +263,22 @@ bakes one launch sequence), with `--compare-cpu` (it compares the stock
 chunked prefill), and it prefills through the token loop rather than the
 chunked graph, which batches layers 24..39 once.
 
-**The server does not take `--loop-passes` yet.** `serve` parses the flag and
-refuses to start above 1, naming the reason: its scheduler drives
-`BatchEngine`, whose KV and GDN state are packed per slot with no room for the
-pass blocks' own caches, the per-request entry/mixer scratch, or a per-slot
-pass count. What exists for the batched path today is nothing, so a request
-knob would be a promise the engine cannot keep. Phase 2 adds it together with
-the R9700 build.
+**The server serves looped runs one request at a time.**
+
+```text
+hipml serve --gguf <Q4_K_M> --port 8093 --slots 1 --drafts 0 \
+            --loop-passes 3 --loop-adapter ckpt_200.safetensors
+```
+
+`--loop-passes` above 1 requires `--slots 1` and no drafter (`--drafts 0`, no
+`--mtp`/`--loop-mtp`); any other shape is refused at startup with the reason.
+The pass count is the launch's, not the request's: `BatchEngine` holds packed
+per-slot KV and GDN state with no room for the pass blocks, so a second
+concurrent request would need state the engine does not have. A looped request
+therefore decodes on the single-sequence engine (`sched/eager.rs`), prefills
+through the token loop (not the chunked graph), skips the prefix cache (its
+snapshots cover only the base state), never joins the batched path, and never
+speculates.
 
 ## Where the code lives
 
@@ -288,6 +297,7 @@ the R9700 build.
 | `hipml-kernels/src/ssm.rs` | `SsmGpuLayer::apply_loras_in/out` |
 | `hipml-model/src/gpu/loop_run.rs` | device fold upload, entry, mixer, LoopCD |
 | `hipml-model/src/gpu/looped.rs` | `enable_loop`, `run_token_looped` |
+| `hipml-cli/src/serve/sched/eager.rs` | the single-slot looped decode step |
 | `hipml-cli/src/loop_gate.rs` | `loop-gate` parity command |
 | `hipml-cli/src/loop_import.rs` | `loop-import` |
 
@@ -304,3 +314,131 @@ gate: it compares looped device logits against the looped CPU reference per
 pass count, and checks stock CPU ids at T=1 for identity. It exits non-zero on
 any row. Phase 1 does not run it — no GPU is touched — so the table on the
 card is the claim and Phase 2 fills it.
+
+## Phase 2 runbook (rtx, R9700)
+
+Nothing here runs until the card says GO and the R9700 is free. The card that
+owns the machine is 1918; its download queue lands both files in
+`C:\models\looped-qwen3.8-27b\`:
+
+| file | size | sha256 |
+|---|---|---|
+| `ckpt_200.safetensors` | 240 MB | `f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6` |
+| `model-mtp.safetensors` | 810 MB | `e058c2481ca8b8fcad2b08b96022d6b6b50254acfcfd47efdb9ea2001fa5b77a` |
+
+The GGUF the benches use is the stock `Qwen3.8-27B-Q4_K_M` already on the box.
+The llama.cpp side of the table is `qwen3.8-27b-q4-mtp3`, its own port and its
+own task; do not stop, unload or reconfigure it.
+
+### 0. Ground rules
+
+- Ports: hipml on **8093** and llama.cpp on **8092**. **8080 and 8090 are
+  off-limits** (they belong to the router and a served app).
+- Never touch `C:\llama.cpp\*`, `models.ini`, the llama-router task, the
+  drivers, Windows Update, or mlx-serve. No reboots.
+- One bench at a time: the card is 32 GB, and the llama.cpp baseline is an
+  external process whose VRAM the accounting must include.
+- Every number below is a row in the card's table with the command that
+  produced it. A number without a command is not a result.
+
+### 1. Build on rtx
+
+ROCm 7.2.1, the HIP SDK the rest of the tree is built against:
+
+```bat
+set HIP_PATH=C:\Program Files\AMD\ROCm\7.2
+cargo build --release --features hip -p hipml-cli
+hipml devices
+hipml parity
+```
+
+`hipml parity` must be green before anything is measured, including the seven
+`lora_*`/`rms_ratio`/`scale`/`mixer_out`/`entry_out`/`loopcd` rows: those are
+the only device evidence the adapter kernels have. If `HIP_PATH` is unset the
+kernels are skipped and parity reports them as skipped — that is a failed
+build, not a pass.
+
+Then the CPU gates, which need no GPU:
+
+```bat
+cargo test -p hipml-core --test loop_parity
+cargo test --workspace
+```
+
+### 2. Convert the MTP head
+
+```bat
+hipml loop-import --mtp C:\models\looped-qwen3.8-27b\model-mtp.safetensors ^
+                  --out C:\models\looped-qwen3.8-27b\loop-mtp.gguf
+```
+
+It writes the 15 tensors under the `blk.64.*` names the drafter reads, re-reads
+them with the engine's own reader, and prints the count. Check the sha256 of
+both inputs against the table above before trusting the output.
+
+### 3. Parity on the device
+
+```bat
+hipml loop-gate --gguf <Q4_K_M.gguf> ^
+                --adapter C:\models\looped-qwen3.8-27b\ckpt_200.safetensors ^
+                --passes 3 --ids 1,2,3,4 --ctx 256 ^
+                --mtp C:\models\looped-qwen3.8-27b\loop-mtp.gguf
+```
+
+It prints one row per pass count: `T=1` stock-CPU vs device ids, `T=2`/`T=3`
+looped CPU vs looped device logits. Exit 0 = every row inside tolerance
+(`Tol::TIGHT` at T=1, `Tol::DEFAULT` above). Paste the table into the card. If
+a row fails, the retrofit is not ready for benches and the run stops there.
+
+### 4. Benches
+
+Three engines, same prompts, `-np 1`:
+
+| row | command |
+|---|---|
+| stock hipml | `hipml generate --device --gguf <Q4_K_M> --ids <ids>` |
+| looped hipml, T=2 | same, `--loop-passes 2 --loop-adapter ckpt_200.safetensors` |
+| looped hipml, T=3 | same, `--loop-passes 3 --loop-adapter ckpt_200.safetensors` (LoopCD 0.15) |
+| llama.cpp | `llama-server` for `qwen3.8-27b-q4-mtp3` on port 8092 (already deployed) |
+
+Also run T=1 with `--loop-adapter` loaded: it must match stock hipml token for
+token, and it is the row that proves the adapter load costs nothing when the
+pass count is 1.
+
+**Decode and prefill tok/s at T=1/2/3.** `hipml generate --device --reps 3`
+reports TTFT and decode tok/s per rep; keep the median and the VRAM high-water
+from the same run. Prompts: 8K, 32K and 80K tokens of in-domain text, the same
+ids for all three engines.
+
+**Tokens per answer.** `serve` on 8093, `-np 1`:
+
+```bat
+hipml serve --gguf <Q4_K_M> --port 8093 --slots 1 --ctx 32768 --drafts 0 ^
+            --loop-passes 3 --loop-adapter C:\models\looped-qwen3.8-27b\ckpt_200.safetensors
+```
+
+One request at a time (the looped path has no batching), `temperature 0`,
+`max_tokens` capped at the fixture's limit. Count completion tokens per answer,
+not per second: a looped model that answers in fewer tokens but slower is a
+different trade, and the card wants both.
+
+**Time to answer on LiveCodeBench and MMLU-Pro subsets.** The same serve
+process, one request per fixture item, wall time from POST to the last streamed
+token, reported as p50/p95 over the subset. Problems that stop at
+`max_tokens` are counted as such and listed, not dropped.
+
+**VRAM at 8K/32K/80K.** `hipml devices` before and after a run, plus the
+engine's own peak from `generate`'s report. Report the delta against stock for
+each T; the design note's table predicts 0.38 / 0.58 / 0.97 GiB at q8 for T=2
+and 0.49 / 0.85 / 1.62 GiB for T=3, plus ~0.28 GiB of folded adapters. A
+measured figure outside that band by more than 15% is a finding, and the note
+gets the measured number in the same PR.
+
+### 5. What "done" looks like
+
+- `hipml parity` green, `loop-gate` green, the T=1 adapter-loaded row
+  token-identical to stock.
+- The six bench tables filled with medians, prompts and the commands.
+- VRAM deltas next to the predicted ones, with any gap explained.
+- The R9700 handed back the way it was found: no hipml process left holding
+  VRAM, ports 8092/8093 closed, the llama.cpp baseline untouched.

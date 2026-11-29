@@ -30,22 +30,35 @@ pub fn warm_up(
         return Ok(());
     }
     let t = Instant::now();
-    // 1. One full prefill tile: every weight page and every prefill kernel the
-    //    admission path will use. Ids are in-vocabulary and never emitted.
-    let n = cfg.chunk.max(2).min(cfg.ctx.max(2));
-    let toks: Vec<u32> = (0..n).map(|i| (i % 1000) as u32 + 1).collect();
     engine.reset_state()?;
     let mut st = engine.new_state();
-    engine.prefill_tile(&toks, &mut st, cfg.chunk, false)?;
+    if cfg.loop_passes > 1 {
+        // A looped launch prefills one token at a time and replays the core on
+        // every pass, so a single token touches every kernel and every pass
+        // block's scratch. Two tokens also give the attention a cached row to
+        // read, which the first token cannot.
+        let _ = engine.forward_token_id(1, &mut st)?;
+        let _ = engine.forward_token(2, &mut st)?;
+    } else {
+        // 1. One full prefill tile: every weight page and every prefill kernel
+        //    the admission path will use. Ids are in-vocabulary and never
+        //    emitted.
+        let n = cfg.chunk.max(2).min(cfg.ctx.max(2));
+        let toks: Vec<u32> = (0..n).map(|i| (i % 1000) as u32 + 1).collect();
+        engine.prefill_tile(&toks, &mut st, cfg.chunk, false)?;
+    }
 
     // 2. One batched step: the batch kernels are a separate set of launches
-    //    from the single-column ones, so they need their own first touch.
-    let b = batch.slots.min(2).max(1);
-    batch.activate(b)?;
-    batch.set_positions(&vec![0; b])?;
-    batch.forward(&vec![1u32; b])?;
-    batch.activate(0)?;
-    batch.reset_state()?;
+    //    from the single-column ones, so they need their own first touch. A
+    //    looped launch never uses them.
+    if cfg.loop_passes == 1 {
+        let b = batch.slots.min(2).max(1);
+        batch.activate(b)?;
+        batch.set_positions(&vec![0; b])?;
+        batch.forward(&vec![1u32; b])?;
+        batch.activate(0)?;
+        batch.reset_state()?;
+    }
 
     // 3. The drafter's weights, if one is loaded. A failure here is not fatal:
     //    the drafter's own path reports its errors when it is used.
