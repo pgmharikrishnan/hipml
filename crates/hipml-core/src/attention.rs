@@ -14,6 +14,7 @@
 //! ```
 
 use crate::config::Config;
+use crate::hook::{ProjHook, Site};
 use crate::mat::Mat;
 use crate::ops::{rmsnorm_f32, rope_multi_f32, sigmoid_f32};
 
@@ -109,13 +110,28 @@ pub fn attn_layer_f32(
     cfg: &Config,
     pos: usize,
 ) -> Vec<f32> {
+    attn_layer_hooked(w, kv, x, cfg, pos, None)
+}
+
+/// [`attn_layer_f32`] with an adapter hook on each of the four projections.
+pub fn attn_layer_hooked(
+    w: &FullAttnW,
+    kv: &mut KvState,
+    x: &[f32],
+    cfg: &Config,
+    pos: usize,
+    hook: Option<&dyn ProjHook>,
+) -> Vec<f32> {
     let hd = cfg.head_dim;
     let n_h = cfg.n_head;
     let n_kv = cfg.n_head_kv;
     let width = n_kv * hd;
 
     // Joint q|gate projection, then the per-head interleaved split.
-    let qg = w.wq.gemv(x);
+    let mut qg = w.wq.gemv(x);
+    if let Some(h) = hook {
+        h.apply(Site::AttnQ, x, &mut qg);
+    }
     let mut q = vec![0.0f32; n_h * hd];
     let mut gate = vec![0.0f32; n_h * hd];
     for h in 0..n_h {
@@ -125,7 +141,11 @@ pub fn attn_layer_f32(
     }
 
     let mut k = w.wk.gemv(x);
-    let v = w.wv.gemv(x);
+    let mut v = w.wv.gemv(x);
+    if let Some(h) = hook {
+        h.apply(Site::AttnK, x, &mut k);
+        h.apply(Site::AttnV, x, &mut v);
+    }
 
     // Per-head RMS norm (build_norm over a 4d view: last dim is head_dim).
     for h in 0..n_h {
@@ -159,5 +179,9 @@ pub fn attn_layer_f32(
     for (o, g) in out.iter_mut().zip(&g) {
         *o *= g;
     }
-    w.wo.gemv(&out)
+    let mut y = w.wo.gemv(&out);
+    if let Some(h) = hook {
+        h.apply(Site::AttnO, &out, &mut y);
+    }
+    y
 }

@@ -113,6 +113,108 @@ impl OpCase {
 /// sizes are deliberately not all powers of two.
 pub fn cases() -> Vec<OpCase> {
     let mut out = vec![
+        // Looped retrofit: rank 16 and hidden-sized vectors, shrunk where the
+        // case does not need the full width.
+        OpCase {
+            name: "lora_down_f32",
+            tol: Tol::DEFAULT,
+            seed: 0x1931_0000_0000_0001,
+            scalars: &[("n", 2053.0), ("rank", 16.0)],
+            build: |rng| {
+                let (n, rank) = (2053usize, 16usize);
+                let x = Tensor::from_fn(vec![n], |_| rng.normal());
+                let a = Tensor::from_fn(vec![rank, n], |_| rng.normal_scaled(0.02));
+                let expected = ops::lora_down_f32(x.data(), a.data(), n, rank);
+                (vec![x, a], expected)
+            },
+        },
+        OpCase {
+            name: "lora_up_add_f32",
+            tol: Tol::DEFAULT,
+            seed: 0x1931_0000_0000_0002,
+            scalars: &[("m", 1024.0), ("rank", 16.0)],
+            build: |rng| {
+                let (m, rank) = (1024usize, 16usize);
+                let t = Tensor::from_fn(vec![rank], |_| rng.normal());
+                let b = Tensor::from_fn(vec![m, rank], |_| rng.normal_scaled(0.02));
+                let y = Tensor::from_fn(vec![m], |_| rng.normal_scaled(0.5));
+                let mut expected = y.data().to_vec();
+                ops::lora_up_add_f32(t.data(), b.data(), &mut expected, rank);
+                (vec![t, b, y.clone()], expected)
+            },
+        },
+        OpCase {
+            name: "rms_ratio_f32",
+            tol: Tol::DEFAULT,
+            seed: 0x1931_0000_0000_0003,
+            scalars: &[("n", 5120.0), ("eps", 1e-6)],
+            build: |rng| {
+                let n = 5120usize;
+                let src = Tensor::from_fn(vec![n], |_| rng.normal());
+                let rf = Tensor::from_fn(vec![n], |_| rng.normal_scaled(1.3));
+                let expected = vec![ops::rms_ratio_f32(src.data(), rf.data(), 1e-6)];
+                (vec![src, rf], expected)
+            },
+        },
+        OpCase {
+            name: "scale_f32",
+            tol: Tol::TIGHT,
+            seed: 0x1931_0000_0000_0004,
+            scalars: &[("n", 5120.0)],
+            build: |rng| {
+                let n = 5120usize;
+                let x = Tensor::from_fn(vec![n], |_| rng.normal());
+                let s = Tensor::new(vec![1], vec![rng.range(0.5, 1.5)]);
+                let expected = ops::scale_f32(x.data(), s.data()[0]);
+                (vec![x, s], expected)
+            },
+        },
+        OpCase {
+            name: "mixer_out_f32",
+            tol: Tol::TIGHT,
+            seed: 0x1931_0000_0000_0005,
+            scalars: &[("n", 5120.0)],
+            build: |rng| {
+                let n = 5120usize;
+                let x = Tensor::from_fn(vec![n], |_| rng.normal());
+                let dk = Tensor::from_fn(vec![n], |_| rng.normal_scaled(0.1));
+                let g = Tensor::from_fn(vec![n], |_| rng.normal_scaled(0.1));
+                let d = Tensor::from_fn(vec![n], |_| rng.normal());
+                let expected = ops::mixer_out_f32(x.data(), dk.data(), g.data(), d.data());
+                (vec![x, dk, g, d], expected)
+            },
+        },
+        OpCase {
+            name: "loopcd_f32",
+            tol: Tol::TIGHT,
+            seed: 0x1931_0000_0000_0007,
+            scalars: &[("n", 5120.0), ("omega", 0.15)],
+            build: |rng| {
+                let n = 5120usize;
+                let x = Tensor::from_fn(vec![n], |_| rng.normal());
+                let rf = Tensor::from_fn(vec![n], |_| rng.normal());
+                let w = Tensor::new(vec![1], vec![0.15]);
+                let expected = ops::loopcd_f32(x.data(), rf.data(), 0.15);
+                (vec![x, rf, w], expected)
+            },
+        },
+        OpCase {
+            name: "entry_out_f32",
+            tol: Tol::TIGHT,
+            seed: 0x1931_0000_0000_0006,
+            scalars: &[("n", 5120.0)],
+            build: |rng| {
+                let n = 5120usize;
+                let a = Tensor::from_fn(vec![n], |_| rng.normal());
+                let sh = Tensor::from_fn(vec![n], |_| rng.normal());
+                let gs = Tensor::from_fn(vec![n], |_| rng.normal_scaled(0.1));
+                let gm = Tensor::from_fn(vec![n], |_| rng.normal_scaled(0.1));
+                let d = Tensor::from_fn(vec![n], |_| rng.normal());
+                let expected =
+                    ops::entry_out_f32(a.data(), sh.data(), gs.data(), gm.data(), d.data());
+                (vec![a, sh, gs, gm, d], expected)
+            },
+        },
         OpCase {
             name: "gemv_f32",
             tol: Tol::DEFAULT,

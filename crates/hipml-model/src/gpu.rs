@@ -68,6 +68,9 @@ mod batch;
 pub use batch::{BatchEngine, MtpBatch, SlotPool, VerifySnap};
 #[path = "gpu/columns.rs"]
 mod columns;
+mod loop_fwd;
+mod loop_run;
+mod looped;
 #[path = "gpu/mtp.rs"]
 mod mtp;
 #[path = "gpu/prefix.rs"]
@@ -213,6 +216,19 @@ pub struct GpuEngine<'a> {
     prefix: Option<hipml_core::prefix_cache::PrefixCache<prefix::Snapshot>>,
     /// R-column verify scratch, allocated on first use and reused after.
     cols: Option<columns::Cols>,
+    /// The looped retrofit's adapters, when `--loop-adapter` was given.
+    loop_gpu: Option<loop_run::LoopGpu>,
+    /// Per extra pass, the appended block indices (one per core layer).
+    pass_blocks: Vec<Vec<usize>>,
+    /// Pass count for the next token; 1 is the stock path.
+    passes: usize,
+    /// Looped-path scratch: the anchor after layer 23, pass 0's output, the
+    /// previous pass, its predecessor (LoopCD's `prev`), and LoopCD's result.
+    la_anchor: Buffer,
+    la_m0: Buffer,
+    la_prev: Buffer,
+    la_penult: Buffer,
+    la_out: Buffer,
 }
 
 /// The one-launch job list for a block's `ffn_gate` + `ffn_up` pair, or `None`
@@ -348,6 +364,14 @@ impl<'a> GpuEngine<'a> {
             trace: None,
             prefix: None,
             cols: None,
+            loop_gpu: None,
+            pass_blocks: Vec::new(),
+            passes: 1,
+            la_anchor: zeros(n)?,
+            la_m0: zeros(n)?,
+            la_prev: zeros(n)?,
+            la_penult: zeros(n)?,
+            la_out: zeros(n)?,
         };
         // The attention blocks' q/k/v job lists need the block input buffer,
         // which is allocated above; binding them here keeps every pointer in
@@ -459,6 +483,12 @@ impl<'a> GpuEngine<'a> {
         let cfg = &self.cfg;
         let drop = self.ablate;
         let pos = st.pos;
+        // A looped run replays layers 24..39 several times, so the pass count
+        // decides the launch sequence; it has its own body and skips the
+        // captured graph and the ablation switches.
+        if self.passes > 1 {
+            return self.run_token_looped(token, st, set_step, head);
+        }
         if set_step {
             l.set_step(pos, pos + 1, token as usize)?;
         }

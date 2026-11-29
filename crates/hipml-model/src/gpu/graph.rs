@@ -53,6 +53,12 @@ impl GpuEngine<'_> {
     /// cached positions, and a graph bakes its grid. Capturing at 0 and then
     /// replaying at 8K would run the mono kernel over the whole cache.
     pub fn build_token_graph(&mut self, pos: usize) -> Result<(), String> {
+        // A looped run replays layers 24..39 `passes` times, so the launch
+        // sequence depends on a request-level knob. The graph bakes the
+        // sequence it captured, so a looped engine stays on the eager path.
+        if self.passes > 1 {
+            return Err("looped runs use the eager token path, not the captured graph".to_string());
+        }
         let l = self.model.launcher();
         let mut work = GpuState { pos };
         // No warm-up token here: running one would append to every layer's KV

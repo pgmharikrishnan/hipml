@@ -586,3 +586,63 @@ pub fn attn_decode_f32(
     }
     out
 }
+
+/// Reference for `lora_down_f32`: `t[r] = dot(a[r], x)`, `a` is `[rank][n_in]`.
+pub fn lora_down_f32(x: &[f32], a: &[f32], n_in: usize, rank: usize) -> Vec<f32> {
+    (0..rank)
+        .map(|r| {
+            let row = &a[r * n_in..(r + 1) * n_in];
+            row.iter().zip(x).map(|(w, v)| w * v).sum()
+        })
+        .collect()
+}
+
+/// Reference for `lora_up_add_f32`: `y[o] += dot(b[o], t)`, `b` is
+/// `[n_out][rank]`.
+pub fn lora_up_add_f32(t: &[f32], b: &[f32], y: &mut [f32], rank: usize) {
+    for (o, yv) in y.iter_mut().enumerate() {
+        let row = &b[o * rank..(o + 1) * rank];
+        *yv += row.iter().zip(t).map(|(w, v)| w * v).sum::<f32>();
+    }
+}
+
+/// Reference for `rms_ratio_f32`.
+pub fn rms_ratio_f32(src: &[f32], reference: &[f32], eps: f32) -> f32 {
+    let n = src.len() as f32;
+    let a = src.iter().map(|v| v * v).sum::<f32>() / n;
+    let b = reference.iter().map(|v| v * v).sum::<f32>() / n;
+    ((a + eps) / (b + eps)).sqrt()
+}
+
+/// Reference for `scale_f32`: `y = x * s[0]`.
+pub fn scale_f32(x: &[f32], s: f32) -> Vec<f32> {
+    x.iter().map(|v| v * s).collect()
+}
+
+/// Reference for `mixer_out_f32`.
+pub fn mixer_out_f32(x: &[f32], dk: &[f32], g: &[f32], delta: &[f32]) -> Vec<f32> {
+    (0..x.len())
+        .map(|i| x[i] + dk[i] * x[i] + g[i] * delta[i])
+        .collect()
+}
+
+/// Reference for `entry_out_f32`.
+pub fn entry_out_f32(
+    anchor: &[f32],
+    s_hat: &[f32],
+    gs: &[f32],
+    gm: &[f32],
+    delta: &[f32],
+) -> Vec<f32> {
+    (0..anchor.len())
+        .map(|i| anchor[i] + gs[i] * (s_hat[i] - anchor[i]) + gm[i] * delta[i])
+        .collect()
+}
+
+/// Reference for `loopcd_f32`: `y = x + w * (x - reference)`.
+pub fn loopcd_f32(x: &[f32], reference: &[f32], w: f32) -> Vec<f32> {
+    x.iter()
+        .zip(reference)
+        .map(|(a, b)| a + w * (a - b))
+        .collect()
+}

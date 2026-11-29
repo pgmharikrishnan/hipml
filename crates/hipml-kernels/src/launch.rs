@@ -84,6 +84,8 @@ pub(crate) mod device {
     };
     #[path = "batch_launch.rs"]
     mod batch_launch;
+    #[path = "looped_launch.rs"]
+    mod looped_launch;
     #[path = "quant_launch.rs"]
     mod quant_launch;
     #[path = "skinny_launch.rs"]
@@ -274,6 +276,15 @@ pub(crate) mod device {
                 }
                 "ssm_layer_f32" => {
                     crate::ssm_launch::layer(self.module(), self.stream(), case, inputs, reps)
+                }
+                n if n.starts_with("lora_")
+                    || n.starts_with("rms_ratio")
+                    || n == "scale_f32"
+                    || n == "mixer_out_f32"
+                    || n == "entry_out_f32"
+                    || n == "loopcd_f32" =>
+                {
+                    self.looped_case(case, inputs, reps)
                 }
                 other => Err(format!("{other} has no device launcher")),
             }

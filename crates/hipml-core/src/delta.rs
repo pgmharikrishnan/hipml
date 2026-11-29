@@ -156,6 +156,18 @@ pub fn ssm_layer_f32(
     x: &[f32],
     cfg: &crate::config::Config,
 ) -> Vec<f32> {
+    ssm_layer_hooked(w, st, x, cfg, None)
+}
+
+/// [`ssm_layer_f32`] with an adapter hook on `qkv`, `beta`, `alpha` and `out`.
+pub fn ssm_layer_hooked(
+    w: &SsmW,
+    st: &mut SsmState,
+    x: &[f32],
+    cfg: &crate::config::Config,
+    hook: Option<&dyn crate::hook::ProjHook>,
+) -> Vec<f32> {
+    use crate::hook::Site;
     let head_k = cfg.ssm_head_k();
     let head_v = cfg.ssm_head_v();
     let n_k = cfg.ssm_n_group;
@@ -165,8 +177,17 @@ pub fn ssm_layer_f32(
     // Projections (qwen35.cpp build_qkvz / ssm_alpha / ssm_beta).
     let mut qkv = w.wqkv.gemv(x);
     let z = w.wgate.gemv(x);
-    let beta = crate::ops::sigmoid_f32(&w.beta.gemv(x));
-    let alpha = w.alpha.gemv(x);
+    let mut beta_logit = w.beta.gemv(x);
+    let mut alpha = w.alpha.gemv(x);
+    if let Some(h) = hook {
+        // The `b` and `a` adapters are trained against the fused `in_proj_ba`
+        // layout, so they land on the beta logits (before the sigmoid, which is
+        // elementwise) and on the raw alpha row.
+        h.apply(Site::SsmBeta, x, &mut beta_logit);
+        h.apply(Site::SsmAlpha, x, &mut alpha);
+        h.apply(Site::SsmQkv, x, &mut qkv);
+    }
+    let beta = crate::ops::sigmoid_f32(&beta_logit);
     let g: Vec<f32> = (0..n_v)
         .map(|h| softplus_f32(alpha[h] + w.dt_bias[h]) * w.a[h])
         .collect();
@@ -192,7 +213,11 @@ pub fn ssm_layer_f32(
         normed[h * head_v..(h + 1) * head_v].copy_from_slice(&r);
     }
     let gated = silu_mul_f32(&z, &normed);
-    w.wout.gemv(&gated)
+    let mut y = w.wout.gemv(&gated);
+    if let Some(h) = hook {
+        h.apply(Site::SsmOut, &gated, &mut y);
+    }
+    y
 }
 
 /// Per-head L2 normalisation used by the delta net.

@@ -52,6 +52,14 @@ struct Args {
     /// Requests allowed to wait for a slot. 0 means "slots only".
     max_queue: Option<usize>,
     max_conns: usize,
+    /// `--loop-passes`: the launch default for the looped retrofit.
+    loop_passes: usize,
+    /// `--loop-adapter`: the F32 safetensors checkpoint.
+    loop_adapter: Option<String>,
+    /// `--loopcd`: LoopCD-Hidden weight.
+    loopcd: Option<f32>,
+    /// `--loop-mtp`: the calibrated MTP head, as `loop-import` writes it.
+    loop_mtp: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -83,6 +91,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
         prefix_mb: 2048,
         max_queue: None,
         max_conns: 64,
+        loop_passes: 1,
+        loop_adapter: None,
+        loopcd: None,
+        loop_mtp: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -150,6 +162,24 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .map_err(|e| format!("bad --max-conns: {e}"))?;
                 i += 2;
             }
+            "--loop-passes" => {
+                a.loop_passes = need(i)?
+                    .parse()
+                    .map_err(|e| format!("bad --loop-passes: {e}"))?;
+                i += 2;
+            }
+            "--loop-adapter" => {
+                a.loop_adapter = Some(need(i)?.to_string());
+                i += 2;
+            }
+            "--loopcd" => {
+                a.loopcd = Some(need(i)?.parse().map_err(|e| format!("bad --loopcd: {e}"))?);
+                i += 2;
+            }
+            "--loop-mtp" => {
+                a.loop_mtp = Some(need(i)?.to_string());
+                i += 2;
+            }
             "--help" | "-h" => return Err("help".to_string()),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -214,6 +244,27 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
+    // The looped retrofit is built into `GpuEngine`, which owns one sequence.
+    // The server's scheduler drives `BatchEngine` instead: packed per-slot KV
+    // and GDN state, with no room yet for the extra pass blocks' own caches and
+    // their per-request entry/mixer. Refuse rather than serve a mixed run.
+    if a.loop_passes > 1 {
+        if a.loop_adapter.is_none() {
+            eprintln!("serve: --loop-passes above 1 needs --loop-adapter");
+            return 2;
+        }
+        eprintln!(
+            "serve: --loop-passes {} is not available in the batched scheduler yet; the \
+             looped path runs in `hipml generate --device --loop-passes N --loop-adapter ...` \
+             and is checked by `hipml loop-gate`",
+            a.loop_passes
+        );
+        return 2;
+    }
+    if a.loop_mtp.is_some() {
+        eprintln!("serve: --loop-mtp needs --loop-passes above 1");
+        return 2;
+    }
     let (mut model, report) = match Model::load(&a.gguf) {
         Ok(m) => m,
         Err(e) => {
